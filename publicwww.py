@@ -25,13 +25,16 @@ or from the command line:
 """
 
 import argparse
+import email.utils
 import json
+import math
 import os
 import sys
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from datetime import datetime, timezone
 
 API = os.environ.get("PUBLICWWW_API", "https://api.publicwww.com")
 USER_AGENT = "publicwww-api-python/1.2"
@@ -72,14 +75,17 @@ class Client:
                 return urllib.request.urlopen(req, timeout=self.timeout)
             except urllib.error.HTTPError as e:
                 try:
-                    err = json.loads(e.read() or b"{}").get("error", {})
+                    payload = json.loads(e.read() or b"{}")
+                    err = payload.get("error", {}) if isinstance(payload, dict) else {}
+                    if not isinstance(err, dict):
+                        err = {"message": str(err)}
                 except ValueError:
                     err = {}
                 # Two different 429s: too_many_requests means "slow down and
                 # repeat", quota_exceeded means "come back tomorrow".
                 if e.code == 429 and err.get("code") == "too_many_requests":
                     wait = e.headers.get("Retry-After") or err.get("retry_after") or 10
-                    time.sleep(int(wait))
+                    time.sleep(_parse_retry_after(wait))
                     continue
                 raise PublicWWWError(e.code, err.get("code", "http_error"),
                                      err.get("message", str(e))) from None
@@ -220,6 +226,24 @@ class Client:
         return self._json("/v1/clusters/%d/delete" % int(cluster_id), body={})
 
 
+def _parse_retry_after(value, default=10):
+    """Parse Retry-After as integer/float seconds or RFC 9110 HTTP-date."""
+    if value is None:
+        return default
+    try:
+        return max(1, int(math.ceil(float(value))))
+    except (TypeError, ValueError):
+        pass
+    try:
+        dt = email.utils.parsedate_to_datetime(str(value))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        delta = (dt - datetime.now(timezone.utc)).total_seconds()
+        return max(1, int(math.ceil(delta)))
+    except Exception:
+        return default
+
+
 def _cluster_line(c):
     return "%s\t%s\t%s\t%s" % (c["id"], c["size"], c["created"], c["name"])
 
@@ -304,8 +328,11 @@ def main(argv=None):
                 print(_cluster_line(c))
                 _note(c)
             else:
-                f = sys.stdin if a.domains_file == "-" else open(a.domains_file)
-                domains = [line.strip() for line in f if line.strip()]
+                if a.domains_file == "-":
+                    domains = [line.lstrip("\ufeff").strip() for line in sys.stdin if line.lstrip("\ufeff").strip()]
+                else:
+                    with open(a.domains_file, encoding="utf-8-sig") as f:
+                        domains = [line.strip() for line in f if line.strip()]
                 print(_cluster_line(pw.create_cluster(domains=domains, name=a.name)))
         elif a.cmd == "cluster-combine":
             print(_cluster_line(pw.combine_clusters(a.operation, a.ids, name=a.name)))
